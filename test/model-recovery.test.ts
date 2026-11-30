@@ -278,8 +278,8 @@ test("a SIGKILL after staging resumes the same receipt without touching the repl
     { execArgv: ["--import", "tsx"], stdio: ["ignore", "ignore", "inherit", "ipc"] });
   t.after(() => { child.kill("SIGKILL"); });
   const [code, signal] = await once(child, "exit");
-  assert.equal(code, null);
-  assert.equal(signal, "SIGKILL");
+  // Windows reports a self-issued SIGKILL as exit code 1 without a POSIX signal.
+  assert.deepEqual([code, signal], process.platform === "win32" ? [1, null] : [null, "SIGKILL"]);
   const file = first.downloads.path(model.id), stage = join(cache, "models", ".cleanup-" + input.requestId, model.id);
   assert.deepEqual(await readFile(stage), payload);
   await assert.rejects(stat(file), { code: "ENOENT" });
