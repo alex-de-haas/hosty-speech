@@ -1,11 +1,11 @@
 {
   "name": "hosty-speech",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {
-    "node": "^22.12.0 || >=24.0.0"
+    "node": "^22.19.0 || >=24.0.0"
   },
   "scripts": {
     "start": "node dist/server.js",
@@ -18,7 +18,7 @@
     "check:native": "node --import tsx scripts/check-native.ts"
   },
   "dependencies": {
-    "@hosty-sdk/app": "0.32.0",
+    "@hosty-sdk/app": "0.56.0",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
     "esbuild": "0.25.12",

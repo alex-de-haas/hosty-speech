@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { mkdir, readFile, rename, writeFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { MODELS, DEFAULT_MODEL, modelById } from "./catalog.js";
+import { ModelInstallations } from "./model-installations.js";
 import { Downloads } from "./downloads.js";
 import { NativeEngine, type BackendChoice, type DeviceInfo } from "./engine.js";
 import { SpeechError } from "./errors.js";
@@ -11,7 +12,7 @@ import { MAX_RECORDING_SECONDS, bytesForDuration, effectiveRecordingSeconds } fr
 
 const BACKENDS = new Set<BackendChoice>(["auto", "cpu", "metal", "vulkan", "cuda", "rocm"]);
 export class SpeechService extends EventEmitter {
-  readonly downloads: Downloads;
+  readonly installations: ModelInstallations;
   private settings: SpeechConfig = { modelId: DEFAULT_MODEL, backend: "auto", recordingLimitSeconds: null };
   private revision = 0;
   private activation: ActivationState = { state: "idle" };
@@ -22,36 +23,74 @@ export class SpeechService extends EventEmitter {
   private devicesList: DeviceInfo[] = [];
   private readonly configPath: string;
   private closed = false;
+  private storageJob: Promise<unknown> | null = null;
   private closing: Promise<void> | null = null;
   constructor(readonly dataDirectory: string, cacheDirectory: string, readonly engine = new NativeEngine({
     nativeLibraryPath: process.env.HOSTY_SPEECH_NATIVE_LIBRARY?.trim() || undefined,
     cudaRuntimeDir: process.env.HOSTY_SPEECH_CUDA_RUNTIME_DIR?.trim() || undefined,
-  })) {
-    super(); this.configPath = join(dataDirectory, "settings.json"); this.downloads = new Downloads(join(cacheDirectory, "models"));
+  }), readonly downloads = new Downloads(join(cacheDirectory, "models")), retryDelays?: readonly number[]) {
+    super(); this.configPath = join(dataDirectory, "settings.json");
+    this.installations = new ModelInstallations(dataDirectory, downloads, id => this.reactivate(id), () => this.changed(), retryDelays);
     this.downloads.on("change", () => this.changed()); engine.on("status", () => this.changed());
+  }
+  get weightsBusy() {
+    return this.closed || !!this.storageJob || !!this.activationJob || !!this.recordingJob || !!this.removalJob
+      || this.activation.state === "loading" || this.engine.status().busy || this.installations.busy;
+  }
+  withModelCleanup<T>(work: (unload: (id: string) => Promise<void>) => Promise<T>): Promise<T> {
+    if (this.weightsBusy) throw new SpeechError(409, "storage_busy", "Speech is busy. Review storage again after the operation finishes.");
+    const job = this.installations.withCleanup(() => Promise.resolve().then(() => work(async id => {
+      const state = this.engine.status();
+      if (state.modelId === id || state.phase === "failed") {
+        await this.engine.unload();
+        this.activation = { state: "idle" };
+      }
+    })));
+    this.storageJob = job;
+    return job.finally(() => { this.storageJob = null; this.changed(); });
   }
   private changed() { if (!this.closed) this.emit("change", this.snapshot()); }
   snapshot(): SpeechSnapshot {
     const engine = this.engine.status();
-    return { revision: this.revision, settings: { ...this.settings }, recording: this.recordingLimits(), removingModelId: this.removingModelId, effective: { modelId: engine.modelId, backend: engine.backend, device: engine.device }, engine,
+    return { revision: this.revision, installations: this.installations.state(), settings: { ...this.settings }, recording: this.recordingLimits(), removingModelId: this.removingModelId, effective: { modelId: engine.modelId, backend: engine.backend, device: engine.device }, engine,
       activation: { ...this.activation }, models: MODELS.map(({ id, name, description, languageLabel, languages, bytes, license }) => ({ id, name, description, languageLabel, languages: [...languages], bytes, license, installed: this.downloads.isInstalled(id) })), downloads: this.downloads.state(), devices: this.devicesList.map(device => ({ ...device })) };
   }
   async initialize() {
     await mkdir(this.dataDirectory, { recursive: true });
+    let legacySelection: string | null = null;
     try {
       const value = JSON.parse(await readFile(this.configPath, "utf8"));
       const limit = value.settings?.recordingLimitSeconds ?? null;
       if (!modelById(value.settings?.modelId) || !BACKENDS.has(value.settings?.backend) || !Number.isSafeInteger(value.revision) || value.revision < 0 || !this.validRecordingLimit(limit)) throw new Error("Saved settings are invalid.");
       this.settings = { modelId: value.settings.modelId, backend: value.settings.backend, recordingLimitSeconds: limit }; this.revision = value.revision;
+      legacySelection = this.settings.modelId;
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new SpeechError(503, "settings_invalid", "Saved speech settings could not be read. Restore the app settings backup."); }
     await this.downloads.initialize();
+    await this.installations.initialize(legacySelection);
     try { this.devicesList = await this.engine.devices(); } catch { this.devicesList = []; }
-    if (this.downloads.isInstalled(this.settings.modelId)) {
-      this.activation = { state: "loading", ...this.settings };
-      try { await this.engine.load({ ...this.settings, modelPath: this.downloads.path(this.settings.modelId) }); this.activation = { state: "idle" }; }
-      catch { this.activation = { state: "failed", ...this.settings, error: "The saved model or accelerator could not be loaded. Choose another option or retry." }; }
+    if (this.installations.state().wanted.includes(this.settings.modelId) && this.downloads.isInstalled(this.settings.modelId)) await this.loadSaved();
+    this.installations.recoverMissing(this.settings.modelId);
+    this.changed();
+  }
+
+  private async loadSaved() {
+    this.activation = { state: "loading", ...this.settings };
+    this.changed();
+    try {
+      await this.engine.load({ ...this.settings, modelPath: this.downloads.path(this.settings.modelId) });
+      this.activation = { state: "idle" };
+    } catch {
+      this.activation = { state: "failed", ...this.settings, error: "The saved model or accelerator could not be loaded. Choose another option or retry." };
     }
     this.changed();
+  }
+
+  private async reactivate(id: string) {
+    await Promise.allSettled([this.activationJob, this.removalJob, this.recordingJob]);
+    if (this.closed || this.settings.modelId !== id || !this.installations.state().wanted.includes(id)
+      || this.removingModelId || (this.engine.status().phase === "ready" && this.engine.status().modelId === id)) return;
+    this.activationJob = this.loadSaved().finally(() => { this.activationJob = null; });
+    await this.activationJob;
   }
   activate(input: unknown) {
     if (this.closed) throw new SpeechError(503, "speech_stopping", "Speech is stopping. Retry after it starts again.");
@@ -68,6 +107,8 @@ export class SpeechService extends EventEmitter {
   private async apply(candidate: SpeechConfig) {
     const previous = { ...this.settings };
     try {
+      if (!this.installations.state().wanted.includes(candidate.modelId)) await this.installations.download(candidate.modelId);
+      if (this.closed) return;
       await this.engine.load({ ...candidate, modelPath: this.downloads.path(candidate.modelId) });
       if (this.closed) return;
       const revision = this.revision + 1;
@@ -96,7 +137,7 @@ export class SpeechService extends EventEmitter {
   private validRecordingLimit(value: unknown): value is number | null { return value === null || typeof value === "number" && Number.isInteger(value) && value >= 15 && value <= MAX_RECORDING_SECONDS; }
   private requireMutationAvailable() {
     if (this.closed) throw new SpeechError(503, "speech_stopping", "Speech is stopping. Retry after it starts again.");
-    if (this.activationJob || this.activation.state === "loading" || this.recordingJob || this.removingModelId || this.engine.status().busy) throw new SpeechError(429, "speech_busy", "Speech recognition is busy. Try again shortly.");
+    if (this.storageJob || this.activationJob || this.activation.state === "loading" || this.recordingJob || this.removingModelId || this.engine.status().busy) throw new SpeechError(429, "speech_busy", "Speech recognition is busy. Try again shortly.");
   }
   recordingLimits(): RecordingLimits {
     const nativeLimit = this.engine.status().modelMaxDurationSeconds;
@@ -130,16 +171,17 @@ export class SpeechService extends EventEmitter {
     this.removingModelId = id; this.changed();
     this.removalJob = Promise.resolve().then(async () => {
       if (this.closed) throw new SpeechError(503, "speech_stopping", "Speech is stopping.");
-      if (this.engine.status().modelId === id) { await this.engine.unload(); this.activation = { state: "idle" }; }
-      if (this.closed) throw new SpeechError(503, "speech_stopping", "Speech is stopping.");
-      await this.downloads.remove(id);
+      await this.installations.uninstall(id, async () => {
+        if (this.engine.status().modelId === id) { await this.engine.unload(); this.activation = { state: "idle" }; }
+        if (this.closed) throw new SpeechError(503, "speech_stopping", "Speech is stopping.");
+      });
     }).finally(() => { this.removingModelId = null; this.removalJob = null; this.changed(); });
     return this.removalJob;
   }
-  capabilities() { const state = this.engine.status(), limits = this.recordingLimits(); return { version: 1, mediaTypes: ["audio/wav"], maxBytes: limits.maxBytes, maxDurationSeconds: limits.maxDurationSeconds, backend: state.backend ? `transcribe.cpp/${state.backend}` : "transcribe.cpp", ready: state.phase === "ready" && state.modelId === this.settings.modelId && (this.settings.backend === "auto" || this.settings.backend === state.backend) && this.activation.state !== "loading" && !this.removingModelId }; }
+  capabilities() { const state = this.engine.status(), limits = this.recordingLimits(); return { version: 1, mediaTypes: ["audio/wav"], maxBytes: limits.maxBytes, maxDurationSeconds: limits.maxDurationSeconds, backend: state.backend ? `transcribe.cpp/${state.backend}` : "transcribe.cpp", ready: state.phase === "ready" && state.modelId === this.settings.modelId && (this.settings.backend === "auto" || this.settings.backend === state.backend) && this.activation.state !== "loading" && !this.removingModelId && !this.storageJob }; }
   async transcribe(wave: Buffer, language: string, signal: AbortSignal) {
     if (this.closed) throw new SpeechError(503, "speech_stopping", "Speech is stopping. Retry after it starts again.");
-    if (this.activation.state === "loading" || this.removingModelId) throw new SpeechError(503, "speech_not_ready", "The speech model is changing. Try again shortly.");
+    if (this.storageJob || this.activation.state === "loading" || this.removingModelId) throw new SpeechError(503, "speech_not_ready", "The speech model is changing. Try again shortly.");
     const state = this.engine.status();
     if (state.busy) throw new SpeechError(429, "speech_busy", "Speech recognition is busy. Try again shortly.");
     const recoverable = state.phase === "failed" && state.modelId === this.settings.modelId && this.downloads.isInstalled(this.settings.modelId);
@@ -156,7 +198,8 @@ export class SpeechService extends EventEmitter {
     this.closed = true;
     this.closing = (async () => {
       // Stop candidate/active native processes before awaiting a pending load's settlement.
-      const outcomes = await Promise.allSettled([this.downloads.close(), this.engine.close(), this.activationJob, this.recordingJob, this.removalJob]);
+      await this.storageJob?.catch(() => {});
+      const outcomes = await Promise.allSettled([this.installations.close(), this.engine.close(), this.activationJob, this.recordingJob, this.removalJob]);
       const failure = outcomes.find(outcome => outcome.status === "rejected");
       if (failure?.status === "rejected") throw failure.reason;
     })();

@@ -3,7 +3,7 @@
   "id": "hosty.speech",
   "name": "Hosty Speech",
   "description": "Local multi-model speech-to-text provider with automatic hardware acceleration.",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "source": {
     "type": "git",
     "repository": "https://github.com/alex-de-haas/hosty-speech.git",
@@ -115,7 +115,8 @@
     ]
   },
   "provides": [
-    "speech-to-text"
+    "speech-to-text",
+    "storage-maintenance"
   ],
   "interfaces": {
     "speech-to-text": [
@@ -126,6 +127,18 @@
         "version": 1,
         "capabilities": [
           "recording"
+        ]
+      }
+    ],
+    "storage-maintenance": [
+      {
+        "key": "default",
+        "endpoint": "http",
+        "path": "/api/storage/v1",
+        "version": 1,
+        "capabilities": [
+          "preview",
+          "apply"
         ]
       }
     ]
@@ -154,5 +167,30 @@
       "label": "Advanced CUDA runtime directory",
       "description": "Optional directory for the matching CUDA runtime libraries required by a native CUDA bundle. Leave empty for normal driver/runtime discovery. Restart to apply."
     }
-  ]
+  ],
+  "storageGroups": {
+    "version": 1,
+    "groups": [
+      {
+        "id": "speech-settings",
+        "label": "Speech settings and model selection",
+        "description": "Recognition settings, selected backend, and model installation choices.",
+        "kind": "essential",
+        "paths": [
+          "data"
+        ]
+      },
+      {
+        "id": "speech-models",
+        "label": "Downloaded speech models",
+        "description": "Verified recognition weights and in-progress downloads.",
+        "kind": "recoverable",
+        "paths": [
+          "cache/models"
+        ],
+        "recovery": "Cleanup unloads idle models and preserves installation choices. Speech downloads missing requested weights from pinned sources at its next start and loads the selected model after verification.",
+        "cleanupInterface": "default"
+      }
+    ]
+  }
 }

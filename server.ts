@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { ProviderKind } from "@hosty-sdk/app/providers";
+import { cleanModels, modelGroup, type StorageAction, type StorageActor, type StorageInput } from "./src/model-cleanup.js";
 import { ProviderClient } from "@hosty-sdk/app/providers/server";
 import { createHostySessionResponse } from "@hosty-sdk/app/session/server";
 import { createHostyUiResponse } from "@hosty-sdk/app/ui/server";
@@ -40,9 +42,10 @@ type Dependencies = {
   service: SpeechService;
   resolveSession?: typeof resolveAppSession;
   validateProvider?: (token: string, signal: AbortSignal) => Promise<unknown>;
+  validateStorage?: (token: string, operation: StorageAction, body: Buffer, signal: AbortSignal) => Promise<StorageActor>;
   assetsDirectory?: string;
 };
-export function createSpeechServer({ service, resolveSession = resolveAppSession, validateProvider, assetsDirectory }: Dependencies) {
+export function createSpeechServer({ service, resolveSession = resolveAppSession, validateProvider, validateStorage, assetsDirectory }: Dependencies) {
   const here = dirname(fileURLToPath(import.meta.url));
   const assets = assetsDirectory ?? (existsSync(join(here, "client.js")) ? here : join(here, "dist"));
   let streams = 0;
@@ -56,6 +59,32 @@ export function createSpeechServer({ service, resolveSession = resolveAppSession
       if (!host || /[\s/\\]/.test(host)) throw new SpeechError(400, "request_invalid", "Invalid request host.");
       const url = new URL(request.url ?? "/", `${isSecure(request) ? "https" : "http"}://${host}`);
       if (request.method === "GET" && url.pathname === "/healthz") return send(response, 200, { status: "running" });
+
+      if (url.pathname.startsWith("/api/storage/v1/")) {
+        const operation = url.pathname.slice("/api/storage/v1/".length);
+        if (request.method !== "POST" || (operation !== "preview" && operation !== "apply"))
+          throw new SpeechError(404, "not_found", "Unknown model storage operation.");
+        const token = request.headers.authorization?.match(/^Bearer (hosty_provider\.2\.[^\s]+)$/)?.[1];
+        if (!token || request.headers.cookie !== undefined || url.search)
+          throw new SpeechError(401, "token_invalid", "A Core-mediated storage request is required.");
+        const body = await bytes(request, 16_384, signal);
+        const authorize = async () => {
+          // Published SDK 0.56 validates arbitrary mediated kinds at runtime.
+          // Its ProviderKind union predates the storage-maintenance contract.
+          const actor = validateStorage ? await validateStorage(token, operation, body, signal) :
+            await new ProviderClient().validateMediated(token, "storage-maintenance" as ProviderKind,
+              { operation, method: "POST", path: "/" + operation, body }, "default", signal);
+          if (actor.hostRole !== "host.admin" || !actor.resourceIds.includes(modelGroup) || !actor.resourceIds.includes("recoverable"))
+            throw new SpeechError(403, "permission_denied", "An administrator must select recoverable speech models.");
+          return actor;
+        };
+        const actor = await authorize();
+        let input: StorageInput;
+        try { input = JSON.parse(body.toString("utf8")); } catch { throw new SpeechError(400, "request_invalid", "Send a JSON object."); }
+        if (!input?.installationId || input.installationId !== process.env.HOSTY_APP_INSTALLATION_ID)
+          throw new SpeechError(409, "installation_changed", "Refresh the installed speech application.");
+        return send(response, 200, await cleanModels(service, operation, input, actor, authorize));
+      }
 
       // Provider authority is validated independently of browser login and before reading audio.
       if (url.pathname.startsWith("/api/speech/v1/")) {
@@ -115,8 +144,8 @@ export function createSpeechServer({ service, resolveSession = resolveAppSession
       const modelAction = /^\/api\/models\/([a-z0-9.-]+)\/(download|cancel|delete)$/.exec(url.pathname);
       if (request.method === "POST" && modelAction) {
         await json(request);
-        if (modelAction[2] === "download") service.downloads.start(modelAction[1]!);
-        else if (modelAction[2] === "cancel") await service.downloads.cancel(modelAction[1]!);
+        if (modelAction[2] === "download") await service.installations.download(modelAction[1]!);
+        else if (modelAction[2] === "cancel") await service.installations.cancel(modelAction[1]!);
         else await service.removeModel(modelAction[1]!);
         return send(response, modelAction[2] === "download" ? 202 : 200, service.snapshot());
       }

@@ -80,6 +80,22 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe("Speech Settings", () => {
+  it.each([["Restore model", "download"], ["Keep uninstalled", "cancel"]])("offers an explicit legacy choice via %s", async (label, action) => {
+    state = { ...state, installations: { wanted: [], legacyMissing: "qwen", retryAt: {} } };
+    const requests: string[] = [];
+    post = path => {
+      requests.push(path);
+      state = { ...state, installations: { wanted: action === "download" ? ["qwen"] : [], legacyMissing: null, retryAt: {} } };
+      return json(state);
+    };
+    render(<SpeechSettings />);
+    const choice = await screen.findByRole("button", { name: label });
+    expect(requests).toEqual([]);
+    fireEvent.click(choice);
+    await waitFor(() => expect(screen.queryByText("Previously selected model is missing")).toBeNull());
+    expect(requests).toEqual([`/api/models/qwen/${action}`]);
+  });
+
   it("keeps a failed model choice while live state updates the actual active model", async () => {
     post = () => json({ message: "The selected model could not be loaded." }, 503);
     render(<SpeechSettings />);
