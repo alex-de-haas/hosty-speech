@@ -1,14 +1,28 @@
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, open, rename, lstat, unlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { MODELS, type CatalogModel } from "./catalog.js";
 import { SpeechError } from "./errors.js";
 import type { DownloadInfo } from "./types.js";
 
+export type WeightStamp = { id: string; bytes: number; identity: string; changeTime: string };
+
+export async function weightStamp(file: string, id: string): Promise<WeightStamp | null> {
+  try {
+    const info = await lstat(file, { bigint: true });
+    if (!info.isFile() || info.nlink !== 1n || info.size > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return { id, bytes: Number(info.size), changeTime: String(info.ctimeNs), identity: [info.dev, info.ino, info.birthtimeNs, info.mtimeNs, info.size].join("/") };
+  } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+}
+
+export function sameWeight(current: WeightStamp | null | undefined, expected: WeightStamp): current is WeightStamp {
+  return current?.identity === expected.identity && current.changeTime === expected.changeTime;
+}
+
 export class Downloads extends EventEmitter {
-  private installed = new Set<string>();
+  private installed = new Map<string, WeightStamp>();
   private progress: Record<string, DownloadInfo> = {};
   private jobs = new Map<string, { controller: AbortController; done: Promise<void> }>();
   private removals = new Map<string, Promise<void>>();
@@ -17,20 +31,42 @@ export class Downloads extends EventEmitter {
   path(id: string) { const model = this.find(id); return join(this.directory, `${model.id}-${model.sha256.slice(0, 16)}.gguf`); }
   isInstalled(id: string) { return this.installed.has(id); }
   state() { return structuredClone(this.progress); }
+  async verifiedWeights(): Promise<WeightStamp[]> {
+    if (!(await lstat(dirname(this.directory))).isDirectory() || !(await lstat(this.directory)).isDirectory())
+      throw new SpeechError(409, "storage_path_changed", "The model cache directory changed.");
+    const files: WeightStamp[] = [];
+    for (const [id, verified] of this.installed) {
+      if (this.jobs.has(id) || this.removals.has(id)) continue;
+      const current = await weightStamp(this.path(id), id);
+      if (sameWeight(current, verified)) files.push(current);
+    }
+    return files.sort((a, b) => a.id.localeCompare(b.id));
+  }
+  forgetEvicted(file: WeightStamp) {
+    if (!sameWeight(this.installed.get(file.id), file)) return;
+    this.installed.delete(file.id);
+    this.update(file.id, { state: "idle", received: 0, total: file.bytes });
+  }
   private update(id: string, value: DownloadInfo) { this.progress[id] = value; this.emit("change"); }
   private async verify(model: CatalogModel, file: string, signal?: AbortSignal) {
     try {
-      const info = await stat(file); if (!info.isFile() || info.size !== model.bytes) return false;
+      const before = await weightStamp(file, model.id); if (before?.bytes !== model.bytes) return null;
       const hash = createHash("sha256");
       for await (const chunk of createReadStream(file, { signal })) hash.update(chunk);
-      return hash.digest("hex") === model.sha256;
-    } catch (error) { if (signal?.aborted) throw signal.reason; return false; }
+      const after = await weightStamp(file, model.id);
+      return hash.digest("hex") === model.sha256 && sameWeight(after, before) ? after : null;
+    } catch (error) { if (signal?.aborted) throw signal.reason; return null; }
+  }
+  async verifyStaged(file: string, reviewed: WeightStamp) {
+    const verified = await this.verify(this.find(reviewed.id), file);
+    return verified?.identity === reviewed.identity ? verified : null;
   }
   async initialize() {
     await mkdir(this.directory, { recursive: true });
     for (const model of this.catalog) {
-      if (await this.verify(model, this.path(model.id))) {
-        this.installed.add(model.id);
+      const verified = await this.verify(model, this.path(model.id));
+      if (verified) {
+        this.installed.set(model.id, verified);
         this.progress[model.id] = { state: "installed", received: model.bytes, total: model.bytes };
       }
     }
@@ -98,9 +134,12 @@ export class Downloads extends EventEmitter {
       } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
       await handle.sync(); await handle.close(); handle = undefined;
       this.update(model.id, { state: "verifying", received, total: model.bytes });
-      if (!await this.verify(model, temporary, signal)) throw new Error("The model checksum does not match the catalog. Retry the download.");
+      const verified = await this.verify(model, temporary, signal);
+      if (!verified) throw new Error("The model checksum does not match the catalog. Retry the download.");
       signal.throwIfAborted(); await rename(temporary, target);
-      this.installed.add(model.id); this.update(model.id, { state: "installed", received: model.bytes, total: model.bytes });
+      const installed = await weightStamp(target, model.id);
+      if (installed?.identity !== verified.identity) throw new Error("The verified model changed during installation.");
+      this.installed.set(model.id, installed); this.update(model.id, { state: "installed", received: model.bytes, total: model.bytes });
     } catch (error) {
       const cancelled = cancel.aborted;
       this.update(model.id, { state: cancelled ? "idle" : "failed", received: 0, total: model.bytes,

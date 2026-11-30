@@ -66,6 +66,12 @@ only those explicit native settings into its isolated worker; ambient Core crede
 Native backend availability still depends on compatible hardware, drivers and runtime libraries.
 No Windows/Linux CUDA execution is claimed by the macOS test results.
 
+Speech backs up model installation choices under app data. After cache loss it downloads missing
+requested weights, verifies them and loads the selected model. Existing verified weights remain
+available offline. In Hosty Storage, **Include nonessential data** can unload an idle model and
+remove its downloaded weights. The installation stays requested for the next start. The model
+library's **Delete** action also removes that request. See [Speech model storage](docs/features/speech-model-storage/feature.md).
+
 Model and backend choices live exclusively in the app's shared settings data. Successful changes
 reinitialize its resident worker; a failed change preserves the previous selection. Concurrent
 recognition returns busy, rather than queueing unbounded audio.

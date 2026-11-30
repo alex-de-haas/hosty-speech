@@ -19,12 +19,14 @@ class FakeService extends EventEmitter {
   removals: string[] = [];
   recordingSettings: unknown[] = [];
   limitSeconds = 600;
+  weightsBusy = false;
+  downloads = { verifiedWeights: async () => [] };
   recognized = 0;
   initializations = 0;
   closes = 0;
   initializedWorker = false;
   initializationFailure?: Error;
-  downloads = { start: (_id: string) => {}, cancel: async (_id: string) => {} };
+  installations = { download: async (_id: string) => {}, cancel: async (_id: string) => {} };
   async initialize() {
     this.initializations++; this.initializedWorker = true;
     if (this.initializationFailure) throw this.initializationFailure;
@@ -43,10 +45,12 @@ class FakeService extends EventEmitter {
 
 async function fixture(t: TestContext, overrides: {
   resolveSession?: (token: string | null) => Promise<AppSessionResult>;
+  validateStorage?: Parameters<typeof createSpeechServer>[0]["validateStorage"];
   validateProvider?: (token: string, signal: AbortSignal) => Promise<unknown>;
 } = {}) {
   const service = new FakeService();
   const server = createSpeechServer({ service: service as unknown as SpeechService,
+    validateStorage: overrides.validateStorage,
     resolveSession: overrides.resolveSession ?? (async (token) => token === browserToken ? admin : { status: 'not-present' }),
     validateProvider: overrides.validateProvider ?? (async (token) => {
       if (token !== providerToken) throw new SpeechError(403, 'provider_forbidden', 'The provider grant is invalid.');
@@ -258,4 +262,39 @@ test('closing an authenticated settings stream removes its change listener', { t
   const [event] = await removed;
   assert.equal(event, 'change');
   assert.equal(service.listenerCount('change'), 0);
+});
+
+test('model cleanup requires the exact Core grant, group, mode, authenticated installation and raw request body', async t => {
+  const prior = process.env.HOSTY_APP_INSTALLATION_ID;
+  process.env.HOSTY_APP_INSTALLATION_ID = 'speech-install';
+  t.after(() => { if (prior === undefined) delete process.env.HOSTY_APP_INSTALLATION_ID; else process.env.HOSTY_APP_INSTALLATION_ID = prior; });
+  let validations = 0, role = 'host.admin', resources = ['speech-models', 'recoverable'];
+  const input = { groupId: 'speech-models', mode: 'recoverable', installationId: 'speech-install' };
+  const body = JSON.stringify(input, null, 2), token = 'hosty_provider.2.fixture';
+  const { origin } = await fixture(t, { validateStorage: async (credential, operation, raw) => {
+    validations++;
+    assert.equal(credential, token); assert.equal(operation, 'preview'); assert.equal(raw.toString(), body);
+    return { userId: 'admin', principalId: 'shell', hostRole: role, resourceIds: resources };
+  } });
+  const post = (credential: string, suffix = '', cookie = false) => fetch(origin + '/api/storage/v1/preview' + suffix,
+    { method: 'POST', headers: { authorization: 'Bearer ' + credential, ...cookie && { cookie: 'session=unexpected' } }, body });
+  for (const credential of [browserToken, 'hosty_provider.1.test', providerToken]) assert.equal((await post(credential)).status, 401);
+  assert.equal((await post(token, '', true)).status, 401);
+  assert.equal((await post(token, '?mode=recoverable')).status, 401);
+  assert.equal(validations, 0);
+  role = 'host.user';
+  assert.equal((await post(token)).status, 403);
+  role = 'host.admin'; resources = ['speech-models', 'cache'];
+  assert.equal((await post(token)).status, 403);
+  resources = ['speech-settings', 'recoverable'];
+  assert.equal((await post(token)).status, 403);
+  resources = ['speech-models', 'recoverable'];
+  process.env.HOSTY_APP_INSTALLATION_ID = 'changed';
+  assert.equal((await post(token)).status, 409);
+  process.env.HOSTY_APP_INSTALLATION_ID = 'speech-install';
+  const response = await post(token);
+  assert.equal(response.status, 200);
+  const json = await response.json();
+  assert.equal(json.eligibleBytes, 0); assert.equal(json.eligibleFiles, 0);
+  assert.match(json.planDigest, /^[a-f0-9]{64}$/);
 });

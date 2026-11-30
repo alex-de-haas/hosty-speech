@@ -1,7 +1,7 @@
 ---
 status: In Progress
 created: 2026-11-05
-updated: 2026-11-10
+updated: 2026-11-26
 summary: A separate local speech application with one shared model, language-labelled model selection and automatic acceleration in its own Settings page.
 ---
 
@@ -254,6 +254,8 @@ dictation, latency and memory on the intended machine; any default revision is e
   tokens for Settings controls, preserving model activation/deletion, limits and identity behavior;
   verify actual dropdown keyboard interaction and desktop/mobile light/dark rendering without ReUI.
 
+- [x] D10. Persist wanted model installations, recover missing pinned weights with verification and bounded retries, and distinguish explicit uninstall from cache loss. Classify settings and weights in Hosty Storage.
+
 ## Creation Approval And Execution
 
 The operator approved app creation and the initial commit by Alex de Haas in chat on 2026-11-06.
@@ -432,3 +434,11 @@ The checks workflow covers macOS, Linux and Windows; physical GPU/model acceptan
 Ignored `.cache/native-smoke/` contains local model files and detailed test output. Reproduce
 native checks using `scripts/native-smoke.ts` with an explicitly selected public/synthetic fixture.
 
+
+### Model storage and recovery — 2026-11-26
+
+D10 passes the service, download and administration UI tests. An isolated native test on macOS
+arm64 (Apple M4 Pro) loaded GigaAM v3 E2E-RNN-T Q8_0 on Metal after recovering 273,724,832 bytes
+from the pinned source into an empty cache. It recognized the synthetic Russian sentence and
+reused the verified weights on restart. The test fixture removed its model, recording and settings.
+See [Speech model storage](../speech-model-storage/feature.md) for the durable layout and recovery behavior.

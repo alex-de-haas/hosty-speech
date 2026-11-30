@@ -3,11 +3,14 @@ import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test, { type TestContext } from 'node:test';
+import test, { beforeEach, afterEach, mock, type TestContext } from 'node:test';
 import { DEFAULT_MODEL, MODELS } from '../src/catalog.js';
 import type { NativeEngine } from '../src/engine.js';
 import type { EngineStatus, LoadOptions, RecognitionResult } from '../src/native-types.js';
 import { SpeechService } from '../src/service.js';
+
+beforeEach(() => { mock.method(globalThis, "fetch", async () => { throw new Error("Offline test host"); }); });
+afterEach(() => mock.restoreAll());
 
 const russian = MODELS.find((model) => model.languages.length === 1 && model.languages[0] === 'ru')!;
 
@@ -286,7 +289,7 @@ test('a model load completing concurrently with shutdown cannot persist its cand
   assert.equal(service.snapshot().revision, 0);
   assert.equal(service.snapshot().settings.modelId, DEFAULT_MODEL);
   await assert.rejects(readFile(settingsPath), { code: 'ENOENT' });
-  assert.deepEqual(await readdir(join(path, 'data')), []);
+  assert.deepEqual(await readdir(join(path, 'data')), ['model-installations.json']);
 });
 
 test('language constraints reject unsupported requests before inference while silence remains empty', async (t) => {
