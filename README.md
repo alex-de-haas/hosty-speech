@@ -36,7 +36,7 @@ long model/language labels within the embedded page.
 
 Install `manifest.json` through Hosty Core and select `local` (ordinary use) or `dev` (registered
 source development). Both are native localCommand profiles. Core supplies identity, data/cache
-directories and a port. Node.js 22.12+ (22.x) or 24+ and npm are required. First setup installs the locked
+directories and a port. Node.js 22.19+ (22.x) or 24+ and npm are required. First setup installs the locked
 dependencies including build tools (`npm ci --include=dev`) and runs `npm run build`; first use
 downloads the selected model from Settings.
 

@@ -11,7 +11,7 @@ Local speech recognition for Hosty apps and dictation. Choose a shared recogniti
 
 ## Requirements
 
-Install Git, Node.js 22.12+ in the 22.x line or Node.js 24+, and npm on the Hosty host. Speech runs
+Install Git, Node.js 22.19+ in the 22.x line or Node.js 24+, and npm on the Hosty host. Speech runs
 as a native local service. Initial setup installs locked dependencies and builds the application.
 Download a model in Settings before using recognition; inference works offline after installation.
 
