@@ -25,6 +25,7 @@ class FakeService extends EventEmitter {
   initializations = 0;
   closes = 0;
   initializedWorker = false;
+  initializing = false;
   initializationFailure?: Error;
   installations = { download: async (_id: string) => {}, cancel: async (_id: string) => {} };
   async initialize() {
@@ -201,13 +202,72 @@ function managedEnvironment(t: TestContext) {
   }
 }
 
-test('listen failure closes the initialized worker instead of leaving a failed app resident', async (t) => {
+test('managed health responds during model verification', { timeout: 5000 }, async (t) => {
+  managedEnvironment(t);
+  const probe = createServer();
+  probe.listen(0, '0.0.0.0'); await once(probe, 'listening');
+  const port = (probe.address() as AddressInfo).port;
+  await new Promise<void>(resolve => probe.close(() => resolve()));
+  const service = new FakeService();
+  service.initialize = async () => {
+    const response = await fetch(`http://127.0.0.1:${port}/healthz`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { status: 'running' });
+  };
+  const runtime = await start({ service: service as unknown as SpeechService, port });
+  await runtime.stop();
+});
+
+for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+  test(`${signal} during model verification is a clean shutdown`, { timeout: 5000 }, async (t) => {
+    managedEnvironment(t);
+    const info = t.mock.method(console, 'info', () => {});
+    const previous = process.listeners(signal);
+    const verification = new AbortController();
+    const service = new FakeService();
+    service.initialize = async () => {
+      // Invoke only the registered application listener, leaving the test runner alone.
+      const shutdown = process.listeners(signal).find(listener => !previous.includes(listener));
+      assert.ok(shutdown);
+      shutdown(signal);
+      verification.signal.throwIfAborted();
+    };
+    service.close = async () => { service.closes++; verification.abort(); };
+    const runtime = await start({ service: service as unknown as SpeechService, port: 0 });
+    t.after(() => runtime.stop());
+    assert.equal(runtime.server.listening, false);
+    assert.equal(service.closes, 1);
+    assert.deepEqual(process.listeners(signal), previous);
+    assert.equal(info.mock.callCount(), 0);
+  });
+}
+
+test('verification abort without a shutdown request still fails startup', async (t) => {
+  managedEnvironment(t);
+  const service = new FakeService();
+  service.initializationFailure = new DOMException('Verification aborted', 'AbortError');
+  await assert.rejects(start({ service: service as unknown as SpeechService, port: 0 }), service.initializationFailure);
+  assert.equal(service.closes, 1);
+});
+
+test('settings mutations are deferred until model verification completes', async (t) => {
+  const { service, origin } = await fixture(t);
+  service.initializing = true;
+  const request = () => fetch(`${origin}/api/settings`, { method: 'POST', body: '{}',
+    headers: { authorization: `Bearer ${browserToken}`, origin, 'content-type': 'application/json' } });
+  assert.equal((await request()).status, 503);
+  assert.equal(service.activations.length, 0);
+  service.initializing = false;
+  assert.equal((await request()).status, 202);
+});
+
+test('listen failure never starts a native worker', async (t) => {
   managedEnvironment(t);
   const blocker = createServer(); blocker.listen(0, '0.0.0.0'); await once(blocker, 'listening');
   t.after(() => new Promise<void>((resolve) => blocker.close(() => resolve())));
   const service = new FakeService();
   await assert.rejects(start({ service: service as unknown as SpeechService, port: (blocker.address() as AddressInfo).port }), { code: 'EADDRINUSE' });
-  assert.equal(service.initializations, 1);
+  assert.equal(service.initializations, 0);
   assert.equal(service.closes, 1);
   assert.equal(service.initializedWorker, false);
 });

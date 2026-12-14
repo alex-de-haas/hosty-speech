@@ -3,7 +3,7 @@
   "id": "hosty.speech",
   "name": "Hosty Speech",
   "description": "Local multi-model speech-to-text provider with automatic hardware acceleration.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "source": {
     "type": "git",
     "repository": "https://github.com/alex-de-haas/hosty-speech.git",

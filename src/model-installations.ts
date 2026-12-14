@@ -41,7 +41,7 @@ export class ModelInstallations {
     return { wanted: [...this.intent.wanted], legacyMissing: this.intent.legacyMissing, retryAt: Object.fromEntries(this.retryAt) };
   }
 
-  async initialize(legacySelection: string | null) {
+  async readIntent(): Promise<boolean> {
     try {
       const value = JSON.parse(await readFile(this.file, "utf8"));
       if (value?.version !== 1 || !validIds(value.wanted) || !validIds(value.removing)
@@ -51,15 +51,20 @@ export class ModelInstallations {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT")
         throw new SpeechError(503, "model_intent_invalid", "Model installation settings could not be read. Restore the app settings backup.");
-      const wanted = MODELS.filter(model => this.downloads.isInstalled(model.id)).map(model => model.id);
-      const legacyMissing = legacySelection && !wanted.includes(legacySelection) ? legacySelection : null;
-      await this.save({ ...empty, wanted, legacyMissing });
+      return false;
     }
     // A crash after saving the uninstall but before unlinking must never reactivate that file.
     for (const id of this.intent.removing.filter(id => modelById(id))) {
       await this.downloads.remove(id);
       await this.save({ ...this.intent, removing: this.intent.removing.filter(entry => entry !== id) });
     }
+    return true;
+  }
+
+  async importLegacy(legacySelection: string | null) {
+    const wanted = MODELS.filter(model => this.downloads.isInstalled(model.id)).map(model => model.id);
+    const legacyMissing = legacySelection && !wanted.includes(legacySelection) ? legacySelection : null;
+    await this.save({ ...empty, wanted, legacyMissing });
   }
 
   recoverMissing(selected: string) {

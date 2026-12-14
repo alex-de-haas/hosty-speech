@@ -1,6 +1,6 @@
 ---
 created: 2026-11-26
-updated: 2026-11-27
+updated: 2026-12-14
 summary: Speech preserves model installation choices in backups and restores missing verified weights into its cache.
 ---
 
@@ -19,6 +19,13 @@ before renaming it into place. The selected model loads as soon as its weights a
 failed transfer has two automatic retries, after 15 seconds and one minute. Settings shows
 download progress, verification, errors and the next retry time. An administrator can retry
 or cancel recovery. Restarting the service starts a new recovery attempt for wanted models.
+
+The HTTP listener serves health checks during startup. Recognition becomes ready after the
+selected model passes verification and loads. Other weights are then checked individually.
+Settings changes and storage maintenance wait for that scan to finish. Pending removals
+are completed before activation. Startup failure closes the listener and native worker.
+SIGTERM or SIGINT during verification cancels the scan and waits for shutdown without
+reporting a startup failure. A worker shutdown failure still causes a nonzero exit.
 
 An upgrade imports verified installed weights. When earlier settings name a model whose file
 is missing, Settings offers **Restore model** or **Keep uninstalled**. A fresh installation
@@ -57,6 +64,10 @@ in app data. A repeat of the confirmed request preserved the restored files.
 
 ## Testing Expectations
 
+- Hold verification open, check health, gate writes, and exercise recognition while a
+  different model is pending. Check port conflicts and failed initialization cleanup.
+  Both termination signals should stop verification cleanly. An unexpected verification
+  abort should still fail startup.
 - Test first use, upgrade with present and missing legacy weights, explicit recovery choices,
   restart with offline verified weights, cache loss and automatic activation.
 - Cover download integrity, unavailable sources, bounded retries, cancellation and shutdown
