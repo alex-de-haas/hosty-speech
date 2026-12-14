@@ -61,10 +61,12 @@ export class Downloads extends EventEmitter {
     const verified = await this.verify(this.find(reviewed.id), file);
     return verified?.identity === reviewed.identity ? verified : null;
   }
-  async initialize() {
+  async initialize(include: (id: string) => boolean = () => true, signal?: AbortSignal) {
     await mkdir(this.directory, { recursive: true });
     for (const model of this.catalog) {
-      const verified = await this.verify(model, this.path(model.id));
+      signal?.throwIfAborted();
+      if (!include(model.id)) continue;
+      const verified = await this.verify(model, this.path(model.id), signal);
       if (verified) {
         this.installed.set(model.id, verified);
         this.progress[model.id] = { state: "installed", received: model.bytes, total: model.bytes };

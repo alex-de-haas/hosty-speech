@@ -23,6 +23,9 @@ export class SpeechService extends EventEmitter {
   private devicesList: DeviceInfo[] = [];
   private readonly configPath: string;
   private closed = false;
+  private readonly startup = new AbortController();
+  private initialized = false;
+  get initializing() { return !this.initialized; }
   private storageJob: Promise<unknown> | null = null;
   private closing: Promise<void> | null = null;
   constructor(readonly dataDirectory: string, cacheDirectory: string, readonly engine = new NativeEngine({
@@ -52,7 +55,7 @@ export class SpeechService extends EventEmitter {
   private changed() { if (!this.closed) this.emit("change", this.snapshot()); }
   snapshot(): SpeechSnapshot {
     const engine = this.engine.status();
-    return { revision: this.revision, installations: this.installations.state(), settings: { ...this.settings }, recording: this.recordingLimits(), removingModelId: this.removingModelId, effective: { modelId: engine.modelId, backend: engine.backend, device: engine.device }, engine,
+    return { initializing: this.initializing, revision: this.revision, installations: this.installations.state(), settings: { ...this.settings }, recording: this.recordingLimits(), removingModelId: this.removingModelId, effective: { modelId: engine.modelId, backend: engine.backend, device: engine.device }, engine,
       activation: { ...this.activation }, models: MODELS.map(({ id, name, description, languageLabel, languages, bytes, license }) => ({ id, name, description, languageLabel, languages: [...languages], bytes, license, installed: this.downloads.isInstalled(id) })), downloads: this.downloads.state(), devices: this.devicesList.map(device => ({ ...device })) };
   }
   async initialize() {
@@ -65,11 +68,21 @@ export class SpeechService extends EventEmitter {
       this.settings = { modelId: value.settings.modelId, backend: value.settings.backend, recordingLimitSeconds: limit }; this.revision = value.revision;
       legacySelection = this.settings.modelId;
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new SpeechError(503, "settings_invalid", "Saved speech settings could not be read. Restore the app settings backup."); }
-    await this.downloads.initialize();
-    await this.installations.initialize(legacySelection);
+    const { signal } = this.startup;
+    const selected = this.settings.modelId;
+    // Finish pending uninstalls before accepting any cached file as loadable.
+    const hasIntent = await this.installations.readIntent();
+    await this.downloads.initialize(id => id === selected, signal);
+    signal.throwIfAborted();
     try { this.devicesList = await this.engine.devices(); } catch { this.devicesList = []; }
-    if (this.installations.state().wanted.includes(this.settings.modelId) && this.downloads.isInstalled(this.settings.modelId)) await this.loadSaved();
-    this.installations.recoverMissing(this.settings.modelId);
+    signal.throwIfAborted();
+    if ((!hasIntent || this.installations.state().wanted.includes(selected)) && this.downloads.isInstalled(selected)) await this.loadSaved();
+    await this.downloads.initialize(id => id !== selected, signal);
+    signal.throwIfAborted();
+    if (!hasIntent) await this.installations.importLegacy(legacySelection);
+    signal.throwIfAborted();
+    this.initialized = true;
+    this.installations.recoverMissing(selected);
     this.changed();
   }
 
@@ -196,6 +209,7 @@ export class SpeechService extends EventEmitter {
   close(): Promise<void> {
     if (this.closing) return this.closing;
     this.closed = true;
+    this.startup.abort();
     this.closing = (async () => {
       // Stop candidate/active native processes before awaiting a pending load's settlement.
       await this.storageJob?.catch(() => {});

@@ -79,6 +79,7 @@ export function createSpeechServer({ service, resolveSession = resolveAppSession
           return actor;
         };
         const actor = await authorize();
+        if (service.initializing) throw new SpeechError(503, "speech_starting", "Speech is verifying stored models.");
         let input: StorageInput;
         try { input = JSON.parse(body.toString("utf8")); } catch { throw new SpeechError(400, "request_invalid", "Send a JSON object."); }
         if (!input?.installationId || input.installationId !== process.env.HOSTY_APP_INSTALLATION_ID)
@@ -138,6 +139,7 @@ export function createSpeechServer({ service, resolveSession = resolveAppSession
         response.writeHead(result.status, Object.fromEntries(result.headers)); response.end(Buffer.from(await result.arrayBuffer())); return;
       }
       requireAdministrator(session);
+      if (service.initializing && request.method !== "GET") throw new SpeechError(503, "speech_starting", "Speech is verifying stored models.");
       if (request.method === "GET" && url.pathname === "/api/settings") return send(response, 200, service.snapshot());
       if (request.method === "POST" && url.pathname === "/api/settings") { service.activate(await json(request)); return send(response, 202, service.snapshot()); }
       if (request.method === "POST" && url.pathname === "/api/recording-settings") { await service.configureRecording(await json(request)); return send(response, 200, service.snapshot()); }
@@ -191,18 +193,32 @@ export async function start(options: { service?: SpeechService; port?: number } 
   const port = options.port ?? Number(process.env.HOSTY_PORT_HTTP ?? process.env.PORT ?? 3520);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("The assigned HTTP port is invalid.");
   const service = options.service ?? new SpeechService(data, cache);
-  let server: ReturnType<typeof createSpeechServer>;
-  try {
-    await service.initialize(); server = createSpeechServer({ service });
-    // Native providers must be reachable through the host gateway by Docker consumers on Linux.
-    await new Promise<void>((resolveListen, reject) => { server.once("error", reject); server.listen(port, "0.0.0.0", resolveListen); });
-  } catch (error) { await service.close(); throw error; }
-  console.info("Hosty Speech is running.");
+  const server = createSpeechServer({ service });
   let stopping: Promise<void> | undefined;
-  const stop = () => stopping ??= (async () => { server.close(); server.closeAllConnections(); await service.close(); })();
+  const stop = () => stopping ??= (async () => {
+    const closed = new Promise<void>(resolve => server.close(() => resolve()));
+    server.closeAllConnections();
+    await Promise.all([closed, service.close()]);
+  })();
   const onSignal = () => { void stop().catch(() => { console.error("The speech worker did not confirm shutdown."); process.exitCode = 1; }); };
-  process.once("SIGTERM", onSignal); process.once("SIGINT", onSignal);
-  server.once("close", () => { process.off("SIGTERM", onSignal); process.off("SIGINT", onSignal); });
+  try {
+    // Native providers must be reachable through the host gateway by Docker consumers on Linux.
+    await new Promise<void>((resolveListen, reject) => {
+      server.once("error", reject);
+      server.listen(port, "0.0.0.0", () => { server.off("error", reject); resolveListen(); });
+    });
+    process.once("SIGTERM", onSignal); process.once("SIGINT", onSignal);
+    server.once("close", () => { process.off("SIGTERM", onSignal); process.off("SIGINT", onSignal); });
+    await service.initialize();
+  } catch (error) {
+    // Closing the service aborts model verification. An unsolicited abort still fails startup.
+    if (!stopping || !(error instanceof Error && error.name === "AbortError")) {
+      await stop();
+      throw error;
+    }
+  }
+  if (stopping) await stopping;
+  else console.info("Hosty Speech is running.");
   return { server, service, stop };
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

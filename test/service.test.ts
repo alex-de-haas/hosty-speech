@@ -79,6 +79,32 @@ async function fixture(t: TestContext, installed = true) {
   return { service, engine, path, settingsPath: join(path, 'data/settings.json'), installedModels };
 }
 
+test('verified selection can serve requests before remaining weights finish verification', async (t) => {
+  const path = await mkdtemp(join(tmpdir(), 'speech-boot-'));
+  const engine = new FakeEngine();
+  const service = new SpeechService(path, join(path, 'cache'), engine as unknown as NativeEngine);
+  t.after(async () => { await service.close(); await rm(path, { recursive: true, force: true }); });
+  const verified = new Set<string>();
+  service.downloads.isInstalled = id => verified.has(id);
+  const phases: string[][] = [];
+  service.downloads.initialize = async (include = () => true) => {
+    const ids = MODELS.map(m => m.id).filter(include);
+    phases.push(ids);
+    assert.equal(service.initializing, true);
+    if (phases.length === 1) {
+      assert.equal(service.capabilities().ready, false);
+    } else {
+      assert.equal(service.capabilities().ready, true);
+      assert.equal((await service.transcribe(recording(), 'auto', new AbortController().signal)).text, 'Пример текста.');
+    }
+    for (const id of ids) verified.add(id);
+  };
+  await service.initialize();
+  assert.deepEqual(phases, [[DEFAULT_MODEL], MODELS.map(m => m.id).filter(id => id !== DEFAULT_MODEL)]);
+  assert.deepEqual(service.installations.state().wanted, MODELS.map(m => m.id));
+  assert.equal(service.initializing, false);
+});
+
 function recording(voiced = true, samples = 1_600) {
   const result = Buffer.alloc(44 + samples * 2);
   result.write('RIFF'); result.writeUInt32LE(result.length - 8, 4); result.write('WAVE', 8);
